@@ -23,9 +23,10 @@ __device__ float bondA(float sigma, float a, float t, float T, float P0_t, float
 __device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t);
 
 // Monte Carlo kernel for European call option ZBC(S1, S2, K) on a zero-coupon bond
-__global__ void zeroCouponBondCallPrice(curandState *state, float *sum, float r0, float sigma, float a,
-                                        float S1, float S2, float K,
-                                        float P0_S1, float P0_S2, float f0_S1,
-                                        int N, int n);
+__global__ void zeroCouponBondCallPrice_k(curandState *devStates, float *sum_payoff, float *sum2_payoff,
+                                          float r0, float sigma, float a,
+                                          float S1, float S2, float K,
+                                          float P0_S1, float P0_S2, float f0_S1,
+                                          int N, int n);
 
 #endif
