@@ -15,4 +15,17 @@ __device__ float shortRate(float r, float sigma, float a, float t, float s, floa
 
 __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma, float a, float t, float T, int N, int n);
 
+// Analytical Hull-White zero-coupon bond helpers B(t, T), A(t, T), and P(t, T)
+__device__ float bondB(float a, float t, float T);
+
+__device__ float bondA(float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t);
+
+__device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t);
+
+// Monte Carlo kernel for European call option ZBC(S1, S2, K) on a zero-coupon bond
+__global__ void zeroCouponBondCallPrice(curandState *state, float *sum, float r0, float sigma, float a,
+                                        float S1, float S2, float K,
+                                        float P0_S1, float P0_S2, float f0_S1,
+                                        int N, int n);
+
 #endif

@@ -67,3 +67,74 @@ __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma,
     if (threadIdx.x == 0)
         atomicAdd(sum, tmp[0]);
 }
+
+// B(t, T) = (1 - exp(-a * (T - t))) / a
+__device__ float bondB(float a, float t, float T)
+{
+    return (1.0f - expf(-a * (T - t))) / a;
+}
+
+// A(t, T) from the analytical Hull-White ZCB expression (subject eq. in Section 6.2)
+__device__ float bondA(float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
+{
+    float B = bondB(a, t, T);
+    float varTerm = (sigma * sigma * (1.0f - expf(-2.0f * a * T)) / (4.0f * a)) * B * B;
+    return (P0_T / P0_t) * expf(B * f0_t - varTerm);
+}
+
+// Analytical zero-coupon bond price P(t, T) = A(t, T) * exp(-B(t, T) * r(t))
+__device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
+{
+    float A = bondA(sigma, a, t, T, P0_t, P0_T, f0_t);
+    float B = bondB(a, t, T);
+    return A * expf(-B * r_t);
+}
+
+// Monte Carlo simulation on GPU for ZBC(S1, S2, K) = E[exp(-int_0^S1 r_s ds) * max(P(S1, S2) - K, 0)]
+__global__ void zeroCouponBondCallPrice(curandState *state, float *sum, float r0, float sigma, float a,
+                                        float S1, float S2, float K,
+                                        float P0_S1, float P0_S2, float f0_S1,
+                                        int N, int n)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float tmp[1024];
+    tmp[threadIdx.x] = 0.0f;
+
+    if (tid < n)
+    {
+        curandState localState = state[tid];
+        float r = r0;
+        float dt = S1 / N;
+        float integral = 0.0f;
+        float s = 0.0f;
+
+        // Simulate short-rate trajectory on [0, S1] and integrate int_0^S1 r_s ds (trapezoidal rule)
+        for (int i = 0; i < N; i++)
+        {
+            float G = curand_normal(&localState);
+            float next_t = s + dt;
+            float next_r = shortRate(r, sigma, a, next_t, s, G);
+            integral += 0.5f * dt * (r + next_r);
+            r = next_r;
+            s = next_t;
+        }
+        state[tid] = localState;
+
+        // Evaluate P(S1, S2) analytically from r(S1) and compute discounted call payoff
+        float P_S1_S2 = analyticalZeroCouponBond(r, sigma, a, S1, S2, P0_S1, P0_S2, f0_S1);
+        float payoff = fmaxf(P_S1_S2 - K, 0.0f);
+        tmp[threadIdx.x] = expf(-integral) * payoff;
+    }
+    __syncthreads();
+
+    // Block-level reduction in shared memory (requires blockDim.x power of 2 <= 1024)
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+    {
+        if (threadIdx.x < stride)
+            tmp[threadIdx.x] += tmp[threadIdx.x + stride];
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0)
+        atomicAdd(sum, tmp[0]);
+}
