@@ -15,6 +15,10 @@ __device__ float shortRate(float r, float sigma, float a, float t, float s, floa
 
 __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma, float a, float t, float T, int N, int n);
 
+float forwardRate(unsigned long long seed, curandState *state, float h, float sigma, float a, float t, float T, int N, int n);
+
+__global__ void recoverTheta(float *f, float *theta, float dT, float sigma, float a, int M);
+
 // Analytical Hull-White zero-coupon bond helpers B(t, T), A(t, T), and P(t, T)
 __device__ float bondB(float a, float t, float T);
 
