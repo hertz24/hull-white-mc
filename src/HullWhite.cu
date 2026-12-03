@@ -95,3 +95,20 @@ float forwardRate(unsigned long long seed, curandState *state, float h, float si
 
     return -(logf(h_avg2) - logf(h_avg1)) / (v2 - v1);
 }
+
+__global__ void recoverTheta(float *f, float *theta, float dT, float sigma, float a, int M)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid <= M)
+    {
+        float dfdT;
+        if (tid == 0)
+            dfdT = (*(f + 1) - *f) / dT;
+        else if (tid == M)
+            dfdT = (*(f + M) - *(f + M - 1)) / dT;
+        else
+            dfdT = (*(f + tid + 1) - *(f + tid - 1)) / (2.0f * dT);
+        float T = tid * dT;
+        *(theta + tid) = dfdT + a * *(f + tid) + (sigma * sigma * (1.0f - expf(-2.0f * a * T))) / (2.0f * a);
+    }
+}
