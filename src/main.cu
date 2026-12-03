@@ -103,6 +103,69 @@ int main(void) {
     printf("95%% CI error: %f\n", ci_error);
     printf("Execution time: %f ms\n", Tim);
 
+    // Question 3 : Sensibilite d_sigma ZBC(5, 10, exp(-0.1)) par Monte Carlo trajectoriel
+    init_curand_state<<<NB, NTPB>>>(seed + 1ULL, n, devStates);
+    testCUDA(cudaGetLastError());
+    testCUDA(cudaMemset(dev_sum, 0, sizeof(float)));
+    testCUDA(cudaMemset(dev_sum2, 0, sizeof(float)));
+
+    float Tim_sens;
+    cudaEvent_t start_sens, stop_sens;
+    cudaEventCreate(&start_sens);
+    cudaEventCreate(&stop_sens);
+    cudaEventRecord(start_sens, 0);
+
+    zeroCouponBondCallSensitivity_k<<<NB, NTPB>>>(
+        devStates, dev_sum, dev_sum2, r0, sigma, a,
+        S1, S2, K, P0_S1, P0_S2, f0_S1,
+        (int)(S1 * N_per_unit), n);
+    testCUDA(cudaGetLastError());
+
+    cudaEventRecord(stop_sens, 0);
+    cudaEventSynchronize(stop_sens);
+    cudaEventElapsedTime(&Tim_sens, start_sens, stop_sens);
+    cudaEventDestroy(start_sens);
+    cudaEventDestroy(stop_sens);
+
+    float sens_mc = 0.0f, sens2_mc = 0.0f;
+    testCUDA(cudaMemcpy(&sens_mc, dev_sum, sizeof(float), cudaMemcpyDeviceToHost));
+    testCUDA(cudaMemcpy(&sens2_mc, dev_sum2, sizeof(float), cudaMemcpyDeviceToHost));
+    double sens_ci_error = 1.96 * sqrt(((double)sens2_mc - (double)sens_mc * (double)sens_mc) / (double)(n - 1));
+
+    // Comparaison avec une approximation par differences finies centrees en sigma = 0.1
+    const float eps = 1e-3f;
+    float zbc_plus = 0.0f, zbc_minus = 0.0f;
+
+    init_curand_state<<<NB, NTPB>>>(seed + 1ULL, n, devStates);
+    testCUDA(cudaGetLastError());
+    testCUDA(cudaMemset(dev_sum, 0, sizeof(float)));
+    zeroCouponBondCallPriceFixedMarket_k<<<NB, NTPB>>>(
+        devStates, dev_sum, r0, sigma + eps, sigma, a,
+        S1, S2, K, P0_S1, P0_S2, f0_S1,
+        (int)(S1 * N_per_unit), n);
+    testCUDA(cudaGetLastError());
+    testCUDA(cudaDeviceSynchronize());
+    testCUDA(cudaMemcpy(&zbc_plus, dev_sum, sizeof(float), cudaMemcpyDeviceToHost));
+
+    init_curand_state<<<NB, NTPB>>>(seed + 1ULL, n, devStates);
+    testCUDA(cudaGetLastError());
+    testCUDA(cudaMemset(dev_sum, 0, sizeof(float)));
+    zeroCouponBondCallPriceFixedMarket_k<<<NB, NTPB>>>(
+        devStates, dev_sum, r0, sigma - eps, sigma, a,
+        S1, S2, K, P0_S1, P0_S2, f0_S1,
+        (int)(S1 * N_per_unit), n);
+    testCUDA(cudaGetLastError());
+    testCUDA(cudaDeviceSynchronize());
+    testCUDA(cudaMemcpy(&zbc_minus, dev_sum, sizeof(float), cudaMemcpyDeviceToHost));
+
+    float sens_fd = (zbc_plus - zbc_minus) / (2.0f * eps);
+
+    printf("\n=== Resultats Sensibilite d_sigma ZBC (Question 3) ===\n");
+    printf("MC pathwise d_sigma ZBC : %f (+/- %f, 95%% CI)\n", sens_mc, sens_ci_error);
+    printf("Finite diff (eps=%.4f): %f\n", eps, sens_fd);
+    printf("Abs diff |MC - FD|      : %f\n", fabsf(sens_mc - sens_fd));
+    printf("Execution time (MC)     : %f ms\n", Tim_sens);
+
     cudaFree(dev_sum);
     cudaFree(dev_sum2);
     cudaFree(devStates);
