@@ -19,4 +19,40 @@ float forwardRate(unsigned long long seed, curandState *state, float h, float si
 
 __global__ void recoverTheta(float *f, float *theta, float dT, float sigma, float a, int M);
 
+// Analytical Hull-White zero-coupon bond helpers B(t, T), A(t, T), and P(t, T)
+__device__ float bondB(float a, float t, float T);
+
+__device__ float bondA(float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t);
+
+__device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t);
+
+// Monte Carlo kernel for European call option ZBC(S1, S2, K) on a zero-coupon bond
+__global__ void zeroCouponBondCallPrice_k(curandState *devStates, float *sum_payoff, float *sum2_payoff,
+                                          float r0, float sigma, float a,
+                                          float S1, float S2, float K,
+                                          float P0_S1, float P0_S2, float f0_S1,
+                                          int N, int n);
+
+// Sensitivity d_sigma r(t) induction helper and d_sigma P(t, T)
+__device__ float dShortRate_dsigma(float dr, float sigma, float a, float t, float s, float G);
+
+__device__ float dZeroCouponBond_dsigma(float P_t_T, float dr_t, float sigma, float a, float t, float T);
+
+// Short-rate step with fixed market curve (adjusts theta for sigma != sigma0)
+__device__ float shortRateFixedMarket(float r, float sigma, float sigma0, float a, float t, float s, float G);
+
+// Monte Carlo kernel for ZBC(S1, S2, K) under fixed market curve (used for finite differences)
+__global__ void zeroCouponBondCallPriceFixedMarket_k(curandState *devStates, float *sum_payoff,
+                                                     float r0, float sigma, float sigma0, float a,
+                                                     float S1, float S2, float K,
+                                                     float P0_S1, float P0_S2, float f0_S1,
+                                                     int N, int n);
+
+// Monte Carlo kernel for pathwise sensitivity d_sigma ZBC(S1, S2, K)
+__global__ void zeroCouponBondCallSensitivity_k(curandState *devStates, float *sum_sens, float *sum2_sens,
+                                                float r0, float sigma, float a,
+                                                float S1, float S2, float K,
+                                                float P0_S1, float P0_S2, float f0_S1,
+                                                int N, int n);
+
 #endif

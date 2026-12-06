@@ -112,3 +112,244 @@ __global__ void recoverTheta(float *f, float *theta, float dT, float sigma, floa
         *(theta + tid) = dfdT + a * *(f + tid) + (sigma * sigma * (1.0f - expf(-2.0f * a * T))) / (2.0f * a);
     }
 }
+
+// B(t, T) = (1 - exp(-a * (T - t))) / a
+__device__ float bondB(float a, float t, float T)
+{
+    return (1.0f - expf(-a * (T - t))) / a;
+}
+
+// A(t, T) from the analytical Hull-White ZCB expression (subject eq. in Section 6.2)
+__device__ float bondA(float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
+{
+    float B = bondB(a, t, T);
+    float varTerm = (sigma * sigma * (1.0f - expf(-2.0f * a * T)) / (4.0f * a)) * B * B;
+    return (P0_T / P0_t) * expf(B * f0_t - varTerm);
+}
+
+// Analytical zero-coupon bond price P(t, T) = A(t, T) * exp(-B(t, T) * r(t))
+__device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
+{
+    float A = bondA(sigma, a, t, T, P0_t, P0_T, f0_t);
+    float B = bondB(a, t, T);
+    return A * expf(-B * r_t);
+}
+
+// Monte Carlo simulation on GPU for ZBC(S1, S2, K) = E[exp(-int_0^S1 r_s ds) * max(P(S1, S2) - K, 0)]
+__global__ void zeroCouponBondCallPrice_k(curandState *devStates, float *sum_payoff, float *sum2_payoff,
+                                          float r0, float sigma, float a,
+                                          float S1, float S2, float K,
+                                          float P0_S1, float P0_S2, float f0_S1,
+                                          int N, int n)
+{
+    int idx = threadIdx.x + blockDim.x * blockIdx.x;
+    __shared__ float dev_payoff[1024];
+    __shared__ float dev2_payoff[1024];
+    dev_payoff[threadIdx.x] = 0.0f;
+    dev2_payoff[threadIdx.x] = 0.0f;
+
+    if (idx < n)
+    {
+        // Copie de l'etat cuRAND dans les registres pour la performance
+        curandState localState = devStates[idx];
+        float r = r0;
+        float dt = S1 / N;
+        float integral = 0.0f;
+        float s = 0.0f;
+
+        // Simulation de la trajectoire sur [0, S1] et integrale par la methode des trapezes
+        for (int i = 0; i < N; i++)
+        {
+            float G = curand_normal(&localState);
+            float next_t = s + dt;
+            float next_r = shortRate(r, sigma, a, next_t, s, G);
+            integral += 0.5f * dt * (r + next_r);
+            r = next_r;
+            s = next_t;
+        }
+
+        // Calcul du payoff actualise: exp(-int_0^S1 r_s ds) * max(P(S1, S2) - K, 0)
+        float P_S1_S2 = analyticalZeroCouponBond(r, sigma, a, S1, S2, P0_S1, P0_S2, f0_S1);
+        float payoff = 0.0f;
+        if (P_S1_S2 > K)
+        {
+            payoff = expf(-integral) * (P_S1_S2 - K);
+        }
+        dev_payoff[threadIdx.x] = payoff;
+        dev2_payoff[threadIdx.x] = payoff * payoff;
+
+        // Sauvegarde de l'etat cuRAND
+        devStates[idx] = localState;
+    }
+    __syncthreads();
+
+    for (int i = blockDim.x / 2; i > 0; i /= 2)
+    {
+        if (threadIdx.x < i)
+        {
+            dev_payoff[threadIdx.x] += dev_payoff[i + threadIdx.x];
+            dev2_payoff[threadIdx.x] += dev2_payoff[i + threadIdx.x];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0)
+    {
+        atomicAdd(sum_payoff, dev_payoff[0] / n);
+        atomicAdd(sum2_payoff, dev2_payoff[0] / n);
+    }
+}
+
+// Induction for d_sigma r(t) = M_{s,t} + (Sigma_{s,t} / sigma) * G
+__device__ float dShortRate_dsigma(float dr, float sigma, float a, float t, float s, float G)
+{
+    float dt = t - s;
+    float drift = dr * expf(-a * dt) +
+                  (2.0f * sigma * expf(-a * t) * (coshf(a * t) - coshf(a * s))) / (a * a);
+    float diff = sqrtf((1.0f - expf(-2.0f * a * dt)) / (2.0f * a));
+    return drift + diff * G;
+}
+
+// Derivative of P(t, T) = A(t, T) * exp(-B(t, T) * r(t)) w.r.t. sigma with fixed market data
+__device__ float dZeroCouponBond_dsigma(float P_t_T, float dr_t, float sigma, float a, float t, float T)
+{
+    float B = bondB(a, t, T);
+    float d_varTerm = (sigma * (1.0f - expf(-2.0f * a * T)) / (2.0f * a)) * B;
+    return -P_t_T * B * (dr_t + d_varTerm);
+}
+
+// Short-rate step keeping initial curve P(0, .) fixed at sigma0 when sigma is perturbed
+__device__ float shortRateFixedMarket(float r, float sigma, float sigma0, float a, float t, float s, float G)
+{
+    float extra_mean = ((sigma * sigma - sigma0 * sigma0) * expf(-a * t) * (coshf(a * t) - coshf(a * s))) / (a * a);
+    return average(r, a, t, s) + extra_mean + uncertainty(sigma, a, t, s) * G;
+}
+
+// Monte Carlo simulation of ZBC(S1, S2, K) with fixed market curve (for finite-difference comparison)
+__global__ void zeroCouponBondCallPriceFixedMarket_k(curandState *devStates, float *sum_payoff,
+                                                     float r0, float sigma, float sigma0, float a,
+                                                     float S1, float S2, float K,
+                                                     float P0_S1, float P0_S2, float f0_S1,
+                                                     int N, int n)
+{
+    int idx = threadIdx.x + blockDim.x * blockIdx.x;
+    __shared__ float dev_payoff[1024];
+    dev_payoff[threadIdx.x] = 0.0f;
+
+    if (idx < n)
+    {
+        // Copie de l'etat cuRAND dans les registres pour la performance
+        curandState localState = devStates[idx];
+        float r = r0;
+        float dt = S1 / N;
+        float integral = 0.0f;
+        float s = 0.0f;
+
+        for (int i = 0; i < N; i++)
+        {
+            float G = curand_normal(&localState);
+            float next_t = s + dt;
+            float next_r = shortRateFixedMarket(r, sigma, sigma0, a, next_t, s, G);
+            integral += 0.5f * dt * (r + next_r);
+            r = next_r;
+            s = next_t;
+        }
+
+        float P_S1_S2 = analyticalZeroCouponBond(r, sigma, a, S1, S2, P0_S1, P0_S2, f0_S1);
+        float payoff = 0.0f;
+        if (P_S1_S2 > K)
+        {
+            payoff = expf(-integral) * (P_S1_S2 - K);
+        }
+        dev_payoff[threadIdx.x] = payoff;
+
+        // Sauvegarde de l'etat cuRAND
+        devStates[idx] = localState;
+    }
+    __syncthreads();
+
+    for (int i = blockDim.x / 2; i > 0; i /= 2)
+    {
+        if (threadIdx.x < i)
+        {
+            dev_payoff[threadIdx.x] += dev_payoff[i + threadIdx.x];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0)
+    {
+        atomicAdd(sum_payoff, dev_payoff[0] / n);
+    }
+}
+
+// Monte Carlo simulation on GPU for pathwise sensitivity d_sigma ZBC(S1, S2, K)
+__global__ void zeroCouponBondCallSensitivity_k(curandState *devStates, float *sum_sens, float *sum2_sens,
+                                                float r0, float sigma, float a,
+                                                float S1, float S2, float K,
+                                                float P0_S1, float P0_S2, float f0_S1,
+                                                int N, int n)
+{
+    int idx = threadIdx.x + blockDim.x * blockIdx.x;
+    __shared__ float dev_sens[1024];
+    __shared__ float dev2_sens[1024];
+    dev_sens[threadIdx.x] = 0.0f;
+    dev2_sens[threadIdx.x] = 0.0f;
+
+    if (idx < n)
+    {
+        // Copie de l'etat cuRAND dans les registres pour la performance
+        curandState localState = devStates[idx];
+        float r = r0;
+        float dr = 0.0f; // d_sigma r(0) = 0
+        float dt = S1 / N;
+        float integral = 0.0f;
+        float d_integral = 0.0f;
+        float s = 0.0f;
+
+        // Simulation conjointe de r(t) et d_sigma r(t) avec le meme bruit gaussien G
+        for (int i = 0; i < N; i++)
+        {
+            float G = curand_normal(&localState);
+            float next_t = s + dt;
+            float next_r = shortRate(r, sigma, a, next_t, s, G);
+            float next_dr = dShortRate_dsigma(dr, sigma, a, next_t, s, G);
+            integral += 0.5f * dt * (r + next_r);
+            d_integral += 0.5f * dt * (dr + next_dr);
+            r = next_r;
+            dr = next_dr;
+            s = next_t;
+        }
+
+        // Calcul de la sensibilite trajectorielle de ZBC(S1, S2, K)
+        float P_S1_S2 = analyticalZeroCouponBond(r, sigma, a, S1, S2, P0_S1, P0_S2, f0_S1);
+        float sens = 0.0f;
+        if (P_S1_S2 > K)
+        {
+            float dP = dZeroCouponBond_dsigma(P_S1_S2, dr, sigma, a, S1, S2);
+            sens = expf(-integral) * (dP - d_integral * (P_S1_S2 - K));
+        }
+        dev_sens[threadIdx.x] = sens;
+        dev2_sens[threadIdx.x] = sens * sens;
+
+        // Sauvegarde de l'etat cuRAND
+        devStates[idx] = localState;
+    }
+    __syncthreads();
+
+    for (int i = blockDim.x / 2; i > 0; i /= 2)
+    {
+        if (threadIdx.x < i)
+        {
+            dev_sens[threadIdx.x] += dev_sens[i + threadIdx.x];
+            dev2_sens[threadIdx.x] += dev2_sens[i + threadIdx.x];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0)
+    {
+        atomicAdd(sum_sens, dev_sens[0] / n);
+        atomicAdd(sum2_sens, dev2_sens[0] / n);
+    }
+}
