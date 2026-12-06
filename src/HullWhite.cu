@@ -7,7 +7,7 @@ __global__ void init_curand_state(unsigned long long seed, int n, curandState *s
         curand_init(seed, tid, 0, state + tid);
 }
 
-__device__ float marketFitting(float t)
+__host__ __device__ float marketFitting(float t)
 {
     float theta = 0.0f;
     if (t >= 0 && t < 5)

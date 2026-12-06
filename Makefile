@@ -1,4 +1,4 @@
-NVCC := /usr/local/cuda-12.9/bin/nvcc
+NVCC := /usr/local/cuda-13.2/bin/nvcc
 
 # temp
 CPPFLAGS := -ccbin $(CONDA_PREFIX)/bin/x86_64-conda-linux-gnu-g++ -Wno-deprecated-gpu-targets

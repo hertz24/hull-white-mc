@@ -5,9 +5,11 @@
 #include "../include/HullWhite.cuh"
 
 // Function that catches the error
-void testCUDA(cudaError_t error, const char *file, int line) {
+void testCUDA(cudaError_t error, const char *file, int line)
+{
 
-    if (error != cudaSuccess) {
+    if (error != cudaSuccess)
+    {
         printf("There is an error in file %s at line %d\n", file, line);
         exit(EXIT_FAILURE);
     }
@@ -19,7 +21,8 @@ void testCUDA(cudaError_t error, const char *file, int line) {
 
 // Helper on host to estimate P(0, T) using the Q1 kernel
 static float estimateP0(curandState *devStates, float *dev_sum, unsigned long long seed,
-                        float sigma, float a, float T, int N, int n, int NB, int NTPB) {
+                        float sigma, float a, float T, int N, int n, int NB, int NTPB)
+{
     init_curand_state<<<NB, NTPB>>>(seed, n, devStates);
     testCUDA(cudaGetLastError());
     testCUDA(cudaMemset(dev_sum, 0, sizeof(float)));
@@ -33,7 +36,36 @@ static float estimateP0(curandState *devStates, float *dev_sum, unsigned long lo
     return sum / n;
 }
 
-int main(void) {
+float hostZeroCouponBondPrice(float sigma, float a, float T, int N)
+{
+    float r = 0.012f;
+    float dt = T / N;
+    float integral = 0.0f;
+    for (int i = 0; i < N; i++)
+    {
+        float t = i * dt;
+        float k1 = marketFitting(t) - a * r;
+        float k2 = marketFitting(t + 0.5f * dt) - a * (r + 0.5f * dt * k1);
+        float k3 = marketFitting(t + 0.5f * dt) - a * (r + 0.5f * dt * k2);
+        float k4 = marketFitting(t + dt) - a * (r + dt * k3);
+        float next_r = r + (dt / 6.0f) * (k1 + 2.0f * k2 + 2.0f * k3 + k4);
+        integral += 0.5f * dt * (r + next_r);
+        r = next_r;
+    }
+    return expf(-integral + 0.5f * sigma * sigma * (1.0f / (a * a)) *
+                                (T - (2.0f / a) * (1.0f - expf(-a * T)) + (1.0f / (2.0f * a)) * (1.0f - expf(-2.0f * a * T))));
+}
+
+float hostForwardRate(float sigma, float a, float T, int N)
+{
+    const float eps = 1e-3f;
+    float P1 = hostZeroCouponBondPrice(sigma, a, T + eps, N);
+    float P0 = hostZeroCouponBondPrice(sigma, a, T - eps, N);
+    return -(logf(P1) - logf(P0)) / (2.0f * eps);
+}
+
+int main(void)
+{
     // Parametres du modele Hull-White (Section 6)
     const float r0 = 0.012f;
     const float a = 1.0f;
