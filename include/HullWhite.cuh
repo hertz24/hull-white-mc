@@ -5,7 +5,7 @@
 
 __global__ void init_curand_state(unsigned long long seed, int n, curandState *state);
 
-__device__ float marketFitting(float t);
+__host__ __device__ float marketFitting(float t);
 
 __device__ float average(float r, float a, float t, float s);
 

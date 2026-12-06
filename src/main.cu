@@ -89,6 +89,217 @@ int main(void)
     testCUDA(cudaMalloc(&dev_sum, sizeof(float)));
     testCUDA(cudaMalloc(&dev_sum2, sizeof(float)));
 
+    // ============================================================
+    // ===== TESTS Q1 + Q2.a ======================================
+    // ============================================================
+    {
+        const int M = 20; // grille [0,10], pas 0.5
+        const float dT = 10.0f / M;
+        const int N_unit = 100;  // pas MC par unité de temps
+        const int N_ref = 10000; // pas pour la référence analytique
+
+        float Pgrid[M + 1];
+        float fgrid[M + 1];
+        float theta_rec[M + 1];
+
+        // ---------- Q1 : P(0,T) Monte Carlo ----------
+        for (int i = 0; i <= M; ++i)
+        {
+            float T = i * dT;
+            Pgrid[i] = estimateP0(devStates, dev_sum, seed, sigma, a, T,
+                                  (int)(T * N_unit), n, NB, NTPB);
+        }
+
+        // ---------- Q1 : f(0,T) par différences finies sur log P ----------
+        for (int i = 0; i <= M; ++i)
+        {
+            if (i == 0)
+                fgrid[i] = -(logf(Pgrid[1]) - logf(Pgrid[0])) / dT;
+            else if (i == M)
+                fgrid[i] = -(logf(Pgrid[M]) - logf(Pgrid[M - 1])) / dT;
+            else
+                fgrid[i] = -(logf(Pgrid[i + 1]) - logf(Pgrid[i - 1])) / (2.0f * dT);
+        }
+
+        printf("\n=== Tests Q1 ===\n");
+        printf("P(0,0)              = %f  (attendu 1)\n", Pgrid[0]);
+        printf("f(0,0)              = %f  (attendu %.4f)\n", fgrid[0], r0);
+
+        // Comparaison P_MC vs P_analytic
+        float maxErrP = 0.0f;
+        for (int i = 0; i <= M; ++i)
+        {
+            float exact = hostZeroCouponBondPrice(sigma, a, i * dT, N_ref);
+            float err = fabsf(Pgrid[i] - exact);
+            if (err > maxErrP)
+                maxErrP = err;
+        }
+        printf("max |P_MC - P_analytic| = %e\n", maxErrP);
+
+        // Comparaison f_MC vs f_analytic
+        float maxErrF = 0.0f;
+        for (int i = 1; i < M; ++i)
+        {
+            float exact = hostForwardRate(sigma, a, i * dT, N_ref);
+            float err = fabsf(fgrid[i] - exact);
+            if (err > maxErrF)
+                maxErrF = err;
+        }
+        printf("max |f_MC - f_analytic| = %e\n", maxErrF);
+
+        // ---------- Q2.a : test unitaire de recoverTheta avec f exact ----------
+        const int Mu = 200;
+        const float dTu = 10.0f / Mu;
+
+        float f_exact_u[201];
+        float theta_exact_u[201];
+        float theta_rec_u[201];
+
+        for (int i = 0; i <= Mu; ++i)
+        {
+            float T = i * dTu;
+            f_exact_u[i] = hostForwardRate(sigma, a, T, N_ref);
+            theta_exact_u[i] = marketFitting(T);
+        }
+
+        float *f_dev_u = nullptr;
+        float *theta_dev_u = nullptr;
+        testCUDA(cudaMalloc(&f_dev_u, (Mu + 1) * sizeof(float)));
+        testCUDA(cudaMalloc(&theta_dev_u, (Mu + 1) * sizeof(float)));
+        testCUDA(cudaMemcpy(f_dev_u, f_exact_u, (Mu + 1) * sizeof(float),
+                            cudaMemcpyHostToDevice));
+
+        recoverTheta<<<(Mu + 1 + 255) / 256, 256>>>(
+            f_dev_u, theta_dev_u, dTu, sigma, a, Mu);
+        testCUDA(cudaGetLastError());
+        testCUDA(cudaDeviceSynchronize());
+        testCUDA(cudaMemcpy(theta_rec_u, theta_dev_u, (Mu + 1) * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+
+        float maxErrThetaUnit = 0.0f;
+        for (int i = 1; i < Mu; ++i)
+        {
+            float err = fabsf(theta_rec_u[i] - theta_exact_u[i]);
+            if (err > maxErrThetaUnit)
+                maxErrThetaUnit = err;
+        }
+        printf("\n=== Test unitaire Q2.a (f exact) ===\n");
+        printf("max |theta_rec - theta_exact| = %e\n", maxErrThetaUnit);
+
+        cudaFree(f_dev_u);
+        cudaFree(theta_dev_u);
+
+        // ---------- Q2.a : test d'intégration avec f Monte Carlo ----------
+        float *f_dev = nullptr;
+        float *theta_dev = nullptr;
+        testCUDA(cudaMalloc(&f_dev, (M + 1) * sizeof(float)));
+        testCUDA(cudaMalloc(&theta_dev, (M + 1) * sizeof(float)));
+        testCUDA(cudaMemcpy(f_dev, fgrid, (M + 1) * sizeof(float),
+                            cudaMemcpyHostToDevice));
+
+        recoverTheta<<<(M + 1 + 255) / 256, 256>>>(
+            f_dev, theta_dev, dT, sigma, a, M);
+        testCUDA(cudaGetLastError());
+        testCUDA(cudaDeviceSynchronize());
+        testCUDA(cudaMemcpy(theta_rec, theta_dev, (M + 1) * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+
+        // Régression linéaire par morceaux
+        auto linreg = [&](int i0, int i1, float &slope, float &intercept)
+        {
+            float sx = 0.f, sy = 0.f, sxx = 0.f, sxy = 0.f;
+            int cnt = 0;
+            for (int i = i0; i <= i1; ++i)
+            {
+                float x = i * dT;
+                float y = theta_rec[i];
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                sxy += x * y;
+                cnt++;
+            }
+            float den = cnt * sxx - sx * sx;
+            slope = (cnt * sxy - sx * sy) / den;
+            intercept = (sy - slope * sx) / cnt;
+        };
+
+        int i5 = M / 2; // indice de T = 5
+        float slope1, inter1, slope2, inter2;
+        linreg(1, i5 - 1, slope1, inter1);     // segment [0,5]
+        linreg(i5 + 1, M - 1, slope2, inter2); // segment [5,10]
+
+        printf("\n=== Test intégration Q2.a (f Monte Carlo) ===\n");
+        printf("[0,5]  : slope=%f intercept=%f   (attendu ~0.0014, ~0.012)\n",
+               slope1, inter1);
+        printf("[5,10] : slope=%f intercept=%f   (attendu ~0.0010, ~0.014)\n",
+               slope2, inter2);
+        printf("continuité : theta(5-) = %f, theta(5+) = %f   (attendu ~0.019)\n",
+               theta_rec[i5 - 1], theta_rec[i5 + 1]);
+
+        cudaFree(f_dev);
+        cudaFree(theta_dev);
+
+        // ---------- Assertions ----------
+        printf("\n=== Bilan ===\n");
+        int failed = 0;
+        if (fabsf(Pgrid[0] - 1.0f) > 1e-5f)
+        {
+            printf("ECHEC P(0,0)\n");
+            failed++;
+        }
+        if (fabsf(fgrid[0] - r0) > 1e-2f)
+        {
+            printf("ECHEC f(0,0)\n");
+            failed++;
+        }
+        if (maxErrP > 1e-2f)
+        {
+            printf("ECHEC Q1 P vs analytic\n");
+            failed++;
+        }
+        if (maxErrF > 2e-2f)
+        {
+            printf("ECHEC Q1 f vs analytic\n");
+            failed++;
+        }
+        if (maxErrThetaUnit > 1e-3f)
+        {
+            printf("ECHEC Q2.a unitaire\n");
+            failed++;
+        }
+        if (fabsf(slope1 - 0.0014f) > 5e-3f)
+        {
+            printf("ECHEC pente [0,5]\n");
+            failed++;
+        }
+        if (fabsf(slope2 - 0.0010f) > 5e-3f)
+        {
+            printf("ECHEC pente [5,10]\n");
+            failed++;
+        }
+        if (fabsf(inter1 - 0.012f) > 5e-3f)
+        {
+            printf("ECHEC intercept [0,5]\n");
+            failed++;
+        }
+        if (fabsf(inter2 - 0.014f) > 5e-3f)
+        {
+            printf("ECHEC intercept [5,10]\n");
+            failed++;
+        }
+        if (fabsf(theta_rec[i5 - 1] - theta_rec[i5 + 1]) > 5e-3f)
+        {
+            printf("ECHEC continuité en T=5\n");
+            failed++;
+        }
+
+        if (failed == 0)
+            printf("Tous les tests passent.\n");
+        else
+            printf("%d test(s) en échec.\n", failed);
+    }
+
     // Estimation des donnees de marche P(0, S1), P(0, S2) et f(0, S1) via Q1
     const float h = 0.05f;
     float P0_S1 = estimateP0(devStates, dev_sum, seed, sigma, a, S1, (int)(S1 * N_per_unit), n, NB, NTPB);
