@@ -42,7 +42,7 @@ __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma,
     {
         curandState localState = state[tid];
         float r = 0.012f;
-        float dt = (T - t) / N;
+        float dt = (N > 0) ? (T - t) / N : 0.0f;
         float integral = 0.0f;
         float s = t;
         for (int i = 0; i < N; i++)
@@ -70,8 +70,8 @@ __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma,
 
 float forwardRate(unsigned long long seed, curandState *state, float h, float sigma, float a, float t, float T, int N, int n)
 {
-    float v1 = T - h;
-    float v2 = T + h;
+    float v1 = fmaxf(t, T - h);
+    float v2 = fminf(10.0f, T + h);
 
     float *avg;
     cudaMalloc(&avg, sizeof(float));

@@ -36,32 +36,36 @@ static float estimateP0(curandState *devStates, float *dev_sum, unsigned long lo
     return sum / n;
 }
 
-float hostZeroCouponBondPrice(float sigma, float a, float T, int N)
+double hostZeroCouponBondPrice(double sigma, double a, double T, int N)
 {
-    float r = 0.012f;
-    float dt = T / N;
-    float integral = 0.0f;
+    if (T <= 0.0 || N <= 0)
+        return 1.0;
+    double r = 0.012;
+    double dt = T / N;
+    double integral = 0.0;
     for (int i = 0; i < N; i++)
     {
-        float t = i * dt;
-        float k1 = marketFitting(t) - a * r;
-        float k2 = marketFitting(t + 0.5f * dt) - a * (r + 0.5f * dt * k1);
-        float k3 = marketFitting(t + 0.5f * dt) - a * (r + 0.5f * dt * k2);
-        float k4 = marketFitting(t + dt) - a * (r + dt * k3);
-        float next_r = r + (dt / 6.0f) * (k1 + 2.0f * k2 + 2.0f * k3 + k4);
-        integral += 0.5f * dt * (r + next_r);
+        double t = i * dt;
+        double k1 = (double)marketFitting((float)t) - a * r;
+        double k2 = (double)marketFitting((float)(t + 0.5 * dt)) - a * (r + 0.5 * dt * k1);
+        double k3 = (double)marketFitting((float)(t + 0.5 * dt)) - a * (r + 0.5 * dt * k2);
+        double k4 = (double)marketFitting((float)(t + dt)) - a * (r + dt * k3);
+        double next_r = r + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        integral += 0.5 * dt * (r + next_r);
         r = next_r;
     }
-    return expf(-integral + 0.5f * sigma * sigma * (1.0f / (a * a)) *
-                                (T - (2.0f / a) * (1.0f - expf(-a * T)) + (1.0f / (2.0f * a)) * (1.0f - expf(-2.0f * a * T))));
+    return exp(-integral + 0.5 * sigma * sigma * (1.0 / (a * a)) *
+                                (T - (2.0 / a) * (1.0 - exp(-a * T)) + (1.0 / (2.0 * a)) * (1.0 - exp(-2.0 * a * T))));
 }
 
-float hostForwardRate(float sigma, float a, float T, int N)
+double hostForwardRate(double sigma, double a, double T, int N)
 {
-    const float eps = 1e-3f;
-    float P1 = hostZeroCouponBondPrice(sigma, a, T + eps, N);
-    float P0 = hostZeroCouponBondPrice(sigma, a, T - eps, N);
-    return -(logf(P1) - logf(P0)) / (2.0f * eps);
+    const double eps = 1e-4;
+    double T0 = (T - eps < 0.0) ? 0.0 : T - eps;
+    double T1 = (T + eps > 10.0) ? 10.0 : T + eps;
+    double P1 = hostZeroCouponBondPrice(sigma, a, T1, N);
+    double P0 = hostZeroCouponBondPrice(sigma, a, T0, N);
+    return -(log(P1) - log(P0)) / (T1 - T0);
 }
 
 int main(void)
@@ -88,6 +92,9 @@ int main(void)
     testCUDA(cudaMalloc(&devStates, n * sizeof(curandState)));
     testCUDA(cudaMalloc(&dev_sum, sizeof(float)));
     testCUDA(cudaMalloc(&dev_sum2, sizeof(float)));
+
+    // Donnees de marche P(0, S1), P(0, S2) et f(0, S1) issues de la grille Q1
+    float P0_S1 = 0.0f, P0_S2 = 0.0f, f0_S1 = 0.0f;
 
     // ============================================================
     // ===== TESTS Q1 + Q2.a ======================================
@@ -298,15 +305,12 @@ int main(void)
             printf("Tous les tests passent.\n");
         else
             printf("%d test(s) en échec.\n", failed);
-    }
 
-    // Estimation des donnees de marche P(0, S1), P(0, S2) et f(0, S1) via Q1
-    const float h = 0.05f;
-    float P0_S1 = estimateP0(devStates, dev_sum, seed, sigma, a, S1, (int)(S1 * N_per_unit), n, NB, NTPB);
-    float P0_S2 = estimateP0(devStates, dev_sum, seed, sigma, a, S2, (int)(S2 * N_per_unit), n, NB, NTPB);
-    float P0_S1_minus = estimateP0(devStates, dev_sum, seed, sigma, a, S1 - h, (int)((S1 - h) * N_per_unit), n, NB, NTPB);
-    float P0_S1_plus = estimateP0(devStates, dev_sum, seed, sigma, a, S1 + h, (int)((S1 + h) * N_per_unit), n, NB, NTPB);
-    float f0_S1 = -(logf(P0_S1_plus) - logf(P0_S1_minus)) / (2.0f * h);
+        // Recuperation directe des valeurs pour Q2.b et Q3 (S1=5, S2=10)
+        P0_S1 = Pgrid[M / 2];
+        P0_S2 = Pgrid[M];
+        f0_S1 = fgrid[M / 2];
+    }
 
     // Question 2.b : Simulation Monte Carlo de ZBC(5, 10, exp(-0.1))
     init_curand_state<<<NB, NTPB>>>(seed + 1ULL, n, devStates);
