@@ -1,0 +1,273 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+
+% Palette Sorbonne
+\definecolor{SorbonneNavy}{RGB}{27, 54, 93}
+\definecolor{SorbonneSteel}{RGB}{44, 95, 138}
+\definecolor{SorbonneLight}{RGB}{238, 243, 249}
+
+\setbeamercolor{structure}{fg=SorbonneNavy}
+\setbeamercolor{palette primary}{bg=SorbonneNavy,fg=white}
+\setbeamercolor{palette secondary}{bg=SorbonneSteel,fg=white}
+\setbeamercolor{palette tertiary}{bg=SorbonneNavy,fg=white}
+\setbeamercolor{titlelike}{bg=SorbonneNavy,fg=white}
+\setbeamercolor{block title}{bg=SorbonneNavy,fg=white}
+\setbeamercolor{block body}{bg=SorbonneLight,fg=black}
+\setbeamercolor{frametitle}{bg=SorbonneNavy,fg=white}
+
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}{
+  \leavevmode%
+  \hbox{%
+    \begin{beamercolorbox}[wd=.42\paperwidth,ht=2.2ex,dp=0.9ex,left]{author in head/foot}%
+      \hspace*{1.5ex}\usebeamerfont{author in head/foot}Radouane Aouini \& Henry Zheng
+    \end{beamercolorbox}%
+    \begin{beamercolorbox}[wd=.38\paperwidth,ht=2.2ex,dp=0.9ex,center]{title in head/foot}%
+      \usebeamerfont{title in head/foot}HPCA -- Projet 6 : Hull-White MC
+    \end{beamercolorbox}%
+    \begin{beamercolorbox}[wd=.20\paperwidth,ht=2.2ex,dp=0.9ex,right]{date in head/foot}%
+      \usebeamerfont{date in head/foot}\insertframenumber{} / \inserttotalframenumber\hspace*{1.5ex}
+    \end{beamercolorbox}%
+  }%
+  \vskip0pt%
+}
+
+\title[Hull-White Monte Carlo sur GPU]{Simulation Monte Carlo du mod\`ele de Hull-White\\et calcul de sensibilit\'es}
+\subtitle{HPCA Projet 6 -- Sorbonne Universit\'e}
+\author{Radouane Aouini \and Henry Zheng}
+\institute{Encadrants : L. Abbas-Turki \& Aur\'elien Grenard}
+\date{10 d\'ecembre 2026}
+
+\begin{document}
+
+% ============================================================
+% SLIDE 1 : TITRE
+% ============================================================
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+% ============================================================
+% SLIDE 2 : RESULTATS (1/5) — Q1 : P(0, T) ET f(0, T)
+% ============================================================
+\begin{frame}{R\'esultats (1/5) : Courbe z\'ero-coupon $P(0, T)$ et taux forward $f(0, T)$}
+  \begin{center}
+    \footnotesize
+    \textbf{Mod\`ele \& GPU} : $dr_t = (\theta(t) - a r_t)dt + \sigma dW_t$ ($r_0 = 0.012,\, a = 1,\, \sigma = 0.1$) \quad|\quad RTX 3080, $n = 2^{18} = 262\,144$ trajectoires, $\Delta t = 0.01$, grille $\mathcal{T}_{10}$ ($M = 20$)
+  \end{center}
+  \vspace{-0.2em}
+  \begin{center}
+    \includegraphics[height=0.47\textheight]{figures/fig_q1_curves.pdf}
+  \end{center}
+  \vspace{-0.2em}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.56\textwidth}
+      \footnotesize
+      \setlength{\tabcolsep}{4pt}
+      \begin{tabular}{@{}lccc@{}}
+        \toprule
+        \textbf{Quantit\'e} & \textbf{GPU MC} & \textbf{R\'ef\'erence} & \textbf{Erreur max} \\
+        \midrule
+        $P(0, T)$ sur $\mathcal{T}_{10}$ & -- & RK4 + var. & $6.09 \times 10^{-4}$ \\
+        $f(0, T)$ sur $\mathcal{T}_{10}$ & -- & DF centr\'ee & $1.58 \times 10^{-4}$ \\
+        $P(0, 0)$ / $f(0, 0)$ & $1.000$ / $0.01177$ & $1.000$ / $0.01200$ & $< 2.3 \times 10^{-4}$ \\
+        \bottomrule
+      \end{tabular}
+    \end{column}
+    \begin{column}{0.41\textwidth}
+      \begin{block}{Points cl\'es extraits pour Q2.b \& Q3}
+        \footnotesize
+        $P(0, 5) = 0.947352$, \quad $P(0, 10) = 0.877386$\\
+        $f(0, 5) = 0.012589$ \quad (temps Q1 : $88.2\text{ ms}$)
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================
+% SLIDE 3 : RESULTATS (2/5) — Q2.a : RECONSTRUCTION DE THETA(T)
+% ============================================================
+\begin{frame}{R\'esultats (2/5) : Reconstruction de $\theta(T)$ par noyau CUDA}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \includegraphics[width=\textwidth]{figures/fig_q2a_theta.pdf}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{block}{Inversion de la courbe forward (\'eq. 10)}
+        \footnotesize
+        \[
+          \theta(T) = \frac{\partial f(0,T)}{\partial T} + a f(0,T) + \frac{\sigma^2(1-e^{-2aT})}{2a}
+        \]
+      \end{block}
+      \scriptsize
+      \setlength{\tabcolsep}{3pt}
+      \begin{tabular}{@{}lcc@{}}
+        \toprule
+        \textbf{R\'egression} & \textbf{MC reconstruit} & \textbf{Exact (\'eq. 7)} \\
+        \midrule
+        $[0, 5]$ (pente / ord.) & $0.00131$ / $0.01225$ & $0.00140$ / $0.01200$ \\
+        $[5, 10]$ (pente / ord.) & $0.00094$ / $0.01436$ & $0.00100$ / $0.01400$ \\
+        Continuit\'e $\theta(5^-) / \theta(5^+)$ & $0.0182$ / $0.0194$ & $0.0190$ / $0.0190$ \\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{0.4em}
+      {\footnotesize \textbf{Test unitaire} ($f$ exact, $M_u = 200$) : $\max|\theta_{\text{rec}} - \theta_{\text{exact}}| = \mathbf{1.12 \times 10^{-5}}$ ($0.015\text{ ms}$).}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================
+% SLIDE 4 : RESULTATS (3/5) — Q2.b : PRICING DE ZBC(5, 10, exp(-0.1))
+% ============================================================
+\begin{frame}{R\'esultats (3/5) : Pricing de l'option europ\'eenne $\mathrm{ZBC}(5, 10, e^{-0.1})$}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{0.51\textwidth}
+      \includegraphics[width=\textwidth]{figures/fig_q2b_convergence.pdf}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \begin{block}{Valorisation analytique sur $[S_1, S_2]$}
+        \footnotesize
+        $P(S_1, S_2) = A(S_1, S_2)\exp(-B(S_1, S_2)r(S_1))$\\
+        $\mathrm{ZBC} = E\big[e^{-\int_0^{S_1} r_s ds}(P(S_1, S_2) - K)_+\big]$
+      \end{block}
+      \footnotesize
+      \setlength{\tabcolsep}{4pt}
+      \begin{tabular}{@{}rcc@{}}
+        \toprule
+        \textbf{Trajectoires $n$} & \textbf{$\widehat{\mathrm{ZBC}} \pm \text{IC } 95\%$} & \textbf{Temps (ms)} \\
+        \midrule
+        $4\,096$ & $0.034797 \pm 0.001489$ & $0.17$ \\
+        $16\,384$ & $0.035101 \pm 0.000739$ & $0.17$ \\
+        $65\,536$ & $0.035526 \pm 0.000374$ & $0.31$ \\
+        $262\,144$ & $\mathbf{0.035551 \pm 0.000188}$ & $\mathbf{1.19}$ \\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{0.4em}
+      {\footnotesize Convergence en $O(n^{-1/2})$ : erreur divis\'ee par $8$ pour $64\times$ trajectoires.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================
+% SLIDE 5 : RESULTATS (4/5) — Q3 : SENSIBILITE d_sigma ZBC
+% ============================================================
+\begin{frame}{R\'esultats (4/5) : Sensibilit\'e $\partial_\sigma \mathrm{ZBC}$ vs Diff\'erences finies}
+  \begin{columns}[c,onlytextwidth]
+    \begin{column}{0.50\textwidth}
+      \includegraphics[width=\textwidth]{figures/fig_q3_sensitivity.pdf}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Estimateur trajectoriel (\`a courbe de march\'e fixe)}
+        \footnotesize
+        M\^eme bruit gaussien $G$ pour $r_t$ et $\partial_\sigma r_t$ en un seul noyau GPU ($\partial_\sigma r_0 = 0$).
+      \end{block}
+      \footnotesize
+      \setlength{\tabcolsep}{4pt}
+      \begin{tabular}{@{}lcc@{}}
+        \toprule
+        \textbf{M\'ethode ($\sigma = 0.1$)} & \textbf{Valeur} & \textbf{$|\text{MC} - \text{DF}|$} \\
+        \midrule
+        \textbf{MC trajectoriel} & $\mathbf{0.229119 \pm 0.002008}$ & -- \\
+        DF ($\varepsilon = 10^{-4}$) & $0.229478$ & $3.6 \times 10^{-4}$ \\
+        DF ($\varepsilon = 5\cdot 10^{-4}$) & $0.229105$ & $1.4 \times 10^{-5}$ \\
+        DF ($\varepsilon = 10^{-3}$) & $0.229105$ & $\mathbf{1.4 \times 10^{-5}}$ \\
+        DF ($\varepsilon = 5\cdot 10^{-3}$) & $0.229092$ & $2.7 \times 10^{-5}$ \\
+        DF ($\varepsilon = 10^{-2}$) & $0.228998$ & $1.2 \times 10^{-4}$ \\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{0.4em}
+      {\footnotesize Ex\'ecution MC trajectorielle en \textbf{$2.08\text{ ms}$} (vs $2$ pricings pour la DF).}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================
+% SLIDE 6 : RESULTATS (5/5) — BILAN GLOBAL
+% ============================================================
+\begin{frame}{R\'esultats (5/5) : Synth\`ese et performances GPU}
+  \begin{table}
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{5pt}
+    \begin{tabular}{@{}llccc@{}}
+      \toprule
+      \textbf{Question} & \textbf{Quantit\'e} & \textbf{R\'esultat GPU} & \textbf{Validation / R\'ef\'erence} & \textbf{Temps GPU} \\
+      \midrule
+      \textbf{Q1} & $P(0,T),\, f(0,T)$ & $P(0,5)=0.9474,\; f(0,5)=0.0126$ & Err. max $6.1\!\cdot\!10^{-4}$ / $1.6\!\cdot\!10^{-4}$ & $88.2\text{ ms}$ \\
+      \textbf{Q2.a} & Inversion $\theta(T)$ & Pentes $0.00131$ / $0.00094$ & Test unit. $1.12 \times 10^{-5}$ & $0.015\text{ ms}$ \\
+      \textbf{Q2.b} & $\mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.035551 \pm 0.000188$ & Convergence $O(n^{-1/2})$ & $1.19\text{ ms}$ \\
+      \textbf{Q3} & $\partial_\sigma \mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.229119 \pm 0.002008$ & DF centr\'ee ($10^{-3}$) : $0.229105$ & $2.08\text{ ms}$ \\
+      \bottomrule
+    \end{tabular}
+  \end{table}
+  \vspace{0.3em}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Pr\'ecision num\'erique}
+        \small
+        \begin{itemize}\setlength\itemsep{3pt}
+          \item Transition gaussienne exacte : aucun biais d'Euler sur $r_t$.
+          \item Tirages communs : d\'eriv\'ees $f(0,T)$ et DF tr\`es stables ($|\text{MC} - \text{DF}| = 1.4 \times 10^{-5}$).
+        \end{itemize}
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Efficacit\'e sur RTX 3080}
+        \small
+        \begin{itemize}\setlength\itemsep{3pt}
+          \item $262\,144$ trajectoires simul\'ees en $1\text{--}2\text{ ms}$ par noyau.
+          \item Sensibilit\'e trajectorielle calcul\'ee en un seul lancement de noyau.
+        \end{itemize}
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================
+% SLIDE 7 : EXPLICATION DU CODE (2-3 MIN)
+% ============================================================
+\begin{frame}{Architecture du code et impl\'ementation CUDA}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.47\textwidth}
+      \begin{block}{Organisation modulaire}
+        \small
+        \begin{itemize}\setlength\itemsep{3pt}
+          \item \texttt{include/HullWhite.cuh} : prototypes device \& kernels.
+          \item \texttt{src/HullWhite.cu} :
+            \begin{itemize}\footnotesize
+              \item \textbf{Q1} : \texttt{shortRate}, \texttt{zeroCouponBondPrice}, \texttt{forwardRate}.
+              \item \textbf{Q2.a} : \texttt{recoverTheta} (DF centr\'ee + bords).
+              \item \textbf{Q2.b} : \texttt{bondA}, \texttt{bondB}, \texttt{zeroCouponBondCallPrice\_k}.
+              \item \textbf{Q3} : \texttt{dShortRate\_dsigma}, \texttt{zeroCouponBondCallSensitivity\_k}.
+            \end{itemize}
+          \item \texttt{src/main.cu} : orchestrateur, macro \texttt{testCUDA}, tests unitaires et int\'egration.
+        \end{itemize}
+      \end{block}
+    \end{column}
+    \begin{column}{0.50\textwidth}
+      \begin{block}{Points cl\'es CUDA}
+        \small
+        \begin{itemize}\setlength\itemsep{4pt}
+          \item \textbf{Registres \texttt{cuRAND}} : copie de \texttt{devStates[idx]} dans \texttt{localState} durant la boucle temporelle puis sauvegarde.
+          \item \textbf{R\'eduction en \texttt{\_\_shared\_\_}} : accumulation par bloc de $512$ threads avant un seul \texttt{atomicAdd} global (moyenne + moment d'ordre $2$ pour l'IC $95\%$).
+          \item \textbf{Coh\'erence Q3} : m\^eme tirage $G$ pour $r_t$ et $\partial_\sigma r_t$, et ajustement de $\theta$ dans \texttt{shortRateFixedMarket} pour garder $\{P(0,T), f(0,T)\}$ fixes en diff\'erences finies.
+        \end{itemize}
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}
