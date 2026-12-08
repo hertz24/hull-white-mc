@@ -88,7 +88,7 @@
       \begin{block}{Points de march\'e extraits}
         \footnotesize
         $P(0, 5) = 0.947352$, \quad $P(0, 10) = 0.877386$\\
-        $f(0, 5) = 0.012589$ \quad (calcul courbe : $88.2\text{ ms}$)
+        $f(0, 5) = 0.012589$ \quad (calcul courbe : $2.38\text{ ms}$)
       \end{block}
     \end{column}
   \end{columns}
@@ -206,7 +206,7 @@
       \toprule
       \textbf{\'Etape} & \textbf{Quantit\'e} & \textbf{R\'esultat GPU} & \textbf{Validation / R\'ef\'erence} & \textbf{Temps} \\
       \midrule
-      \textbf{Courbe taux} & $P(0,T),\, f(0,T)$ & $P(0,5)=0.9474,\; f(0,5)=0.0126$ & Err. max $6.1\!\cdot\!10^{-4}$ / $1.6\!\cdot\!10^{-4}$ & $88.2\text{ ms}$ \\
+      \textbf{Courbe taux} & $P(0,T),\, f(0,T)$ & $P(0,5)=0.9474,\; f(0,5)=0.0126$ & Err. max $6.1\!\cdot\!10^{-4}$ / $1.6\!\cdot\!10^{-4}$ & $2.38\text{ ms}$ \\
       \textbf{Calibration} & Drift $\theta(T)$ & Pentes $0.00131$ / $0.00094$ & Test unit. $1.12 \times 10^{-5}$ & $0.015\text{ ms}$ \\
       \textbf{Pricing} & $\mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.035551 \pm 0.000188$ & Convergence $O(n^{-1/2})$ & $1.19\text{ ms}$ \\
       \textbf{Sensibilit\'e} & $\partial_\sigma \mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.229119 \pm 0.002008$ & DF centr\'ee ($10^{-3}$) : $0.229105$ & $2.08\text{ ms}$ \\

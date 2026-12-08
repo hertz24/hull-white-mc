@@ -184,6 +184,63 @@ __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma,
         atomicAdd(sum, tmp[0]);
 }
 
+__global__ void zeroCouponBondCurve_k(curandState *state, float *P_out, float r0, float sigma, float a,
+                                      float dT, int M, int steps_per_grid, int n)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float tmp[1024];
+
+    curandState localState;
+    float r = r0;
+    float integral = 0.0f;
+    float s = 0.0f;
+    float dt = dT / steps_per_grid;
+
+    if (tid < n)
+    {
+        localState = state[tid];
+    }
+
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        P_out[0] = 1.0f;
+    }
+
+    for (int k = 1; k <= M; k++)
+    {
+        tmp[threadIdx.x] = 0.0f;
+        if (tid < n)
+        {
+            for (int j = 0; j < steps_per_grid; j++)
+            {
+                float G = curand_normal(&localState);
+                float next_t = s + dt;
+                float next_r = shortRate(r, sigma, a, next_t, s, G);
+                integral += 0.5f * dt * (r + next_r);
+                r = next_r;
+                s = next_t;
+            }
+            tmp[threadIdx.x] = expf(-integral);
+        }
+        __syncthreads();
+
+        for (int i = blockDim.x / 2; i > 0; i /= 2)
+        {
+            if (threadIdx.x < i)
+                tmp[threadIdx.x] += tmp[threadIdx.x + i];
+            __syncthreads();
+        }
+
+        if (threadIdx.x == 0)
+            atomicAdd(&P_out[k], tmp[0] / n);
+    }
+
+    if (tid < n)
+    {
+        state[tid] = localState;
+    }
+}
+
 __global__ void recoverTheta(float *f, float *theta, float dT, float sigma, float a, int M)
 {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;

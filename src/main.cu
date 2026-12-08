@@ -18,23 +18,6 @@ void testCUDA(cudaError_t error, const char *file, int line)
 // Has to be defined in the compilation in order to get the correct value of the macros __FILE__ and __LINE__
 #define testCUDA(error) (testCUDA(error, __FILE__, __LINE__))
 
-// Helper on host to estimate P(0, T) using the Q1 kernel
-static float estimateP0(curandState *devStates, float *dev_sum, unsigned long long seed,
-                        float sigma, float a, float T, int N, int n, int NB, int NTPB)
-{
-    init_curand_state<<<NB, NTPB>>>(seed, n, devStates);
-    testCUDA(cudaGetLastError());
-    testCUDA(cudaMemset(dev_sum, 0, sizeof(float)));
-
-    zeroCouponBondPrice<<<NB, NTPB>>>(devStates, dev_sum, sigma, a, 0.0f, T, N, n);
-    testCUDA(cudaGetLastError());
-    testCUDA(cudaDeviceSynchronize());
-
-    float sum = 0.0f;
-    testCUDA(cudaMemcpy(&sum, dev_sum, sizeof(float), cudaMemcpyDeviceToHost));
-    return sum / n;
-}
-
 int main(void)
 {
     // Parametres du modele Hull-White (Section 6)
@@ -76,13 +59,31 @@ int main(void)
         float fgrid[M + 1];
         float theta_rec[M + 1];
 
-        // ---------- Q1 : P(0,T) Monte Carlo ----------
-        for (int i = 0; i <= M; ++i)
-        {
-            float T = i * dT;
-            Pgrid[i] = estimateP0(devStates, dev_sum, seed, sigma, a, T,
-                                  (int)(T * N_unit), n, NB, NTPB);
-        }
+        // ---------- Q1 : P(0,T) Monte Carlo en un seul lancement GPU ----------
+        float *P_dev = nullptr;
+        testCUDA(cudaMalloc(&P_dev, (M + 1) * sizeof(float)));
+        testCUDA(cudaMemset(P_dev, 0, (M + 1) * sizeof(float)));
+
+        init_curand_state<<<NB, NTPB>>>(seed, n, devStates);
+        testCUDA(cudaGetLastError());
+
+        float Tim_q1 = 0.0f;
+        cudaEvent_t start_q1, stop_q1;
+        cudaEventCreate(&start_q1);
+        cudaEventCreate(&stop_q1);
+        cudaEventRecord(start_q1, 0);
+
+        zeroCouponBondCurve_k<<<NB, NTPB>>>(devStates, P_dev, r0, sigma, a, dT, M, (int)(dT * N_unit), n);
+        testCUDA(cudaGetLastError());
+
+        cudaEventRecord(stop_q1, 0);
+        cudaEventSynchronize(stop_q1);
+        cudaEventElapsedTime(&Tim_q1, start_q1, stop_q1);
+        cudaEventDestroy(start_q1);
+        cudaEventDestroy(stop_q1);
+
+        testCUDA(cudaMemcpy(Pgrid, P_dev, (M + 1) * sizeof(float), cudaMemcpyDeviceToHost));
+        cudaFree(P_dev);
 
         // ---------- Q1 : f(0,T) par différences finies sur log P ----------
         for (int i = 0; i <= M; ++i)
@@ -96,6 +97,7 @@ int main(void)
         }
 
         printf("\n=== Tests Q1 ===\n");
+        printf("Execution time Q1   = %f ms\n", Tim_q1);
         printf("P(0,0)              = %f  (attendu 1)\n", Pgrid[0]);
         printf("f(0,0)              = %f  (attendu %.4f)\n", fgrid[0], r0);
 
@@ -379,6 +381,45 @@ int main(void)
     printf("Finite diff (eps=%.4f): %f\n", eps, sens_fd);
     printf("Abs diff |MC - FD|      : %f\n", fabsf(sens_mc - sens_fd));
     printf("Execution time (MC)     : %f ms\n", Tim_sens);
+
+    // Validation analytique Q2.b & Q3 (Brigo & Mercurio [3])
+    double B_S1_S2 = (1.0 - exp(-(double)a * (S2 - S1))) / (double)a;
+    double sigma_P = (double)sigma * B_S1_S2 * sqrt((1.0 - exp(-2.0 * (double)a * S1)) / (2.0 * (double)a));
+    double h_bm = log((double)P0_S2 / ((double)K * (double)P0_S1)) / sigma_P + 0.5 * sigma_P;
+    auto norm_cdf = [](double x) { return 0.5 * erfc(-x / sqrt(2.0)); };
+    auto norm_pdf = [](double x) { return exp(-0.5 * x * x) / sqrt(2.0 * M_PI); };
+    double zbc_exact = (double)P0_S2 * norm_cdf(h_bm) - (double)K * (double)P0_S1 * norm_cdf(h_bm - sigma_P);
+    double sens_exact = (double)P0_S2 * norm_pdf(h_bm) * (sigma_P / (double)sigma);
+    double zbc_lb = fmax((double)P0_S2 - (double)K * (double)P0_S1, 0.0);
+
+    printf("\n=== Bilan Q2.b & Q3 ===\n");
+    printf("ZBC analytique (Brigo-Mercurio)      : %f (err = %e)\n", zbc_exact, fabs((double)sum - zbc_exact));
+    printf("d_sigma ZBC analytique               : %f (err = %e)\n", sens_exact, fabs((double)sens_mc - sens_exact));
+    int failed_q23 = 0;
+    if ((double)sum < zbc_lb - 1e-4)
+    {
+        printf("ECHEC borne d'arbitrage ZBC\n");
+        failed_q23++;
+    }
+    if (fabs((double)sum - zbc_exact) > fmax(1e-3, 2.0 * ci_error))
+    {
+        printf("ECHEC Q2.b ZBC vs analytique\n");
+        failed_q23++;
+    }
+    if (fabsf(sens_mc - sens_fd) > 1e-3f)
+    {
+        printf("ECHEC Q3 MC vs differences finies\n");
+        failed_q23++;
+    }
+    if (fabs((double)sens_mc - sens_exact) > fmax(5e-3, 2.0 * sens_ci_error))
+    {
+        printf("ECHEC Q3 d_sigma ZBC vs analytique\n");
+        failed_q23++;
+    }
+    if (failed_q23 == 0)
+        printf("Tous les tests Q2.b & Q3 passent.\n");
+    else
+        printf("%d test(s) Q2.b & Q3 en echec.\n", failed_q23);
 
     cudaFree(dev_sum);
     cudaFree(dev_sum2);

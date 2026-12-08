@@ -45,6 +45,9 @@ __global__ void init_curand_state(unsigned long long seed, int n, curandState *s
 
 __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma, float a, float t, float T, int N, int n);
 
+__global__ void zeroCouponBondCurve_k(curandState *state, float *P_out, float r0, float sigma, float a,
+                                      float dT, int M, int steps_per_grid, int n);
+
 __global__ void recoverTheta(float *f, float *theta, float dT, float sigma, float a, int M);
 
 // Monte Carlo kernel for European call option ZBC(S1, S2, K) on a zero-coupon bond
