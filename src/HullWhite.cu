@@ -1,22 +1,71 @@
 #include "../include/HullWhite.cuh"
 
-__global__ void init_curand_state(unsigned long long seed, int n, curandState *state)
+// ---------------------------------------------------------------------------
+// Host-only
+// ---------------------------------------------------------------------------
+double hostZeroCouponBondPrice(double sigma, double a, double T, int N)
 {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid < n)
-        curand_init(seed, tid, 0, state + tid);
+    if (T <= 0.0 || N <= 0)
+        return 1.0;
+    double r = 0.012;
+    double dt = T / N;
+    double integral = 0.0;
+    for (int i = 0; i < N; i++)
+    {
+        double t = i * dt;
+        double k1 = (double)marketFitting((float)t) - a * r;
+        double k2 = (double)marketFitting((float)(t + 0.5 * dt)) - a * (r + 0.5 * dt * k1);
+        double k3 = (double)marketFitting((float)(t + 0.5 * dt)) - a * (r + 0.5 * dt * k2);
+        double k4 = (double)marketFitting((float)(t + dt)) - a * (r + dt * k3);
+        double next_r = r + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        integral += 0.5 * dt * (r + next_r);
+        r = next_r;
+    }
+    return exp(-integral + 0.5 * sigma * sigma * (1.0 / (a * a)) *
+                               (T - (2.0 / a) * (1.0 - exp(-a * T)) + (1.0 / (2.0 * a)) * (1.0 - exp(-2.0 * a * T))));
 }
 
-__host__ __device__ float marketFitting(float t)
+double hostForwardRate(double sigma, double a, double T, int N)
 {
-    float theta = 0.0f;
-    if (t >= 0 && t < 5)
-        theta = 0.012f + 0.0014f * t;
-    else if (t >= 5 && t <= 10)
-        theta = 0.019f + 0.001f * (t - 5);
-    return theta;
+    const double eps = 1e-4;
+    double T0 = (T - eps < 0.0) ? 0.0 : T - eps;
+    double T1 = (T + eps > 10.0) ? 10.0 : T + eps;
+    double P1 = hostZeroCouponBondPrice(sigma, a, T1, N);
+    double P0 = hostZeroCouponBondPrice(sigma, a, T0, N);
+    return -(log(P1) - log(P0)) / (T1 - T0);
 }
 
+float forwardRate(unsigned long long seed, curandState *state, float h, float sigma, float a, float t, float T, int N, int n)
+{
+    float v1 = fmaxf(t, T - h);
+    float v2 = fminf(10.0f, T + h);
+
+    float *avg;
+    cudaMalloc(&avg, sizeof(float));
+    cudaMemset(avg, 0, sizeof(float));
+
+    float h_avg1, h_avg2;
+
+    init_curand_state<<<(n + 255) / 256, 256>>>(seed, n, state);
+    zeroCouponBondPrice<<<(n + 1023) / 1024, 1024>>>(state, avg, sigma, a, t, v1, N, n);
+    cudaMemcpy(&h_avg1, avg, sizeof(float), cudaMemcpyDeviceToHost);
+    h_avg1 /= (float)n;
+
+    cudaMemset(avg, 0, sizeof(float));
+
+    init_curand_state<<<(n + 255) / 256, 256>>>(seed, n, state);
+    zeroCouponBondPrice<<<(n + 1023) / 1024, 1024>>>(state, avg, sigma, a, t, v2, N, n);
+    cudaMemcpy(&h_avg2, avg, sizeof(float), cudaMemcpyDeviceToHost);
+    h_avg2 /= (float)n;
+
+    cudaFree(avg);
+
+    return -(logf(h_avg2) - logf(h_avg1)) / (v2 - v1);
+}
+
+// ---------------------------------------------------------------------------
+// __device__
+// ---------------------------------------------------------------------------
 __device__ float average(float r, float a, float t, float s)
 {
     float dt = t - s;
@@ -31,6 +80,73 @@ __device__ float uncertainty(float sigma, float a, float t, float s)
 __device__ float shortRate(float r, float sigma, float a, float t, float s, float G)
 {
     return average(r, a, t, s) + uncertainty(sigma, a, t, s) * G;
+}
+
+// B(t, T) = (1 - exp(-a * (T - t))) / a
+__device__ float bondB(float a, float t, float T)
+{
+    return (1.0f - expf(-a * (T - t))) / a;
+}
+
+// A(t, T) from the analytical Hull-White ZCB expression (subject eq. in Section 6.2)
+__device__ float bondA(float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
+{
+    float B = bondB(a, t, T);
+    float varTerm = (sigma * sigma * (1.0f - expf(-2.0f * a * T)) / (4.0f * a)) * B * B;
+    return (P0_T / P0_t) * expf(B * f0_t - varTerm);
+}
+
+// Analytical zero-coupon bond price P(t, T) = A(t, T) * exp(-B(t, T) * r(t))
+__device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
+{
+    float A = bondA(sigma, a, t, T, P0_t, P0_T, f0_t);
+    float B = bondB(a, t, T);
+    return A * expf(-B * r_t);
+}
+
+// Induction for d_sigma r(t) = M_{s,t} + (Sigma_{s,t} / sigma) * G
+__device__ float dShortRate_dsigma(float dr, float sigma, float a, float t, float s, float G)
+{
+    float dt = t - s;
+    float drift = dr * expf(-a * dt) +
+                  (2.0f * sigma * expf(-a * t) * (coshf(a * t) - coshf(a * s))) / (a * a);
+    float diff = sqrtf((1.0f - expf(-2.0f * a * dt)) / (2.0f * a));
+    return drift + diff * G;
+}
+
+// Derivative of P(t, T) = A(t, T) * exp(-B(t, T) * r(t)) w.r.t. sigma with fixed market data
+__device__ float dZeroCouponBond_dsigma(float P_t_T, float dr_t, float sigma, float a, float t, float T)
+{
+    float B = bondB(a, t, T);
+    float d_varTerm = (sigma * (1.0f - expf(-2.0f * a * T)) / (2.0f * a)) * B;
+    return -P_t_T * B * (dr_t + d_varTerm);
+}
+
+// Short-rate step keeping initial curve P(0, .) fixed at sigma0 when sigma is perturbed
+__device__ float shortRateFixedMarket(float r, float sigma, float sigma0, float a, float t, float s, float G)
+{
+    float extra_mean = ((sigma * sigma - sigma0 * sigma0) * expf(-a * t) * (coshf(a * t) - coshf(a * s))) / (a * a);
+    return average(r, a, t, s) + extra_mean + uncertainty(sigma, a, t, s) * G;
+}
+
+__host__ __device__ float marketFitting(float t)
+{
+    float theta = 0.0f;
+    if (t >= 0 && t < 5)
+        theta = 0.012f + 0.0014f * t;
+    else if (t >= 5 && t <= 10)
+        theta = 0.019f + 0.001f * (t - 5);
+    return theta;
+}
+
+// ---------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------
+__global__ void init_curand_state(unsigned long long seed, int n, curandState *state)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < n)
+        curand_init(seed, tid, 0, state + tid);
 }
 
 __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma, float a, float t, float T, int N, int n)
@@ -68,34 +184,6 @@ __global__ void zeroCouponBondPrice(curandState *state, float *sum, float sigma,
         atomicAdd(sum, tmp[0]);
 }
 
-float forwardRate(unsigned long long seed, curandState *state, float h, float sigma, float a, float t, float T, int N, int n)
-{
-    float v1 = fmaxf(t, T - h);
-    float v2 = fminf(10.0f, T + h);
-
-    float *avg;
-    cudaMalloc(&avg, sizeof(float));
-    cudaMemset(avg, 0, sizeof(float));
-
-    float h_avg1, h_avg2;
-
-    init_curand_state<<<(n + 255) / 256, 256>>>(seed, n, state);
-    zeroCouponBondPrice<<<(n + 1023) / 1024, 1024>>>(state, avg, sigma, a, t, v1, N, n);
-    cudaMemcpy(&h_avg1, avg, sizeof(float), cudaMemcpyDeviceToHost);
-    h_avg1 /= (float)n;
-
-    cudaMemset(avg, 0, sizeof(float));
-
-    init_curand_state<<<(n + 255) / 256, 256>>>(seed, n, state);
-    zeroCouponBondPrice<<<(n + 1023) / 1024, 1024>>>(state, avg, sigma, a, t, v2, N, n);
-    cudaMemcpy(&h_avg2, avg, sizeof(float), cudaMemcpyDeviceToHost);
-    h_avg2 /= (float)n;
-
-    cudaFree(avg);
-
-    return -(logf(h_avg2) - logf(h_avg1)) / (v2 - v1);
-}
-
 __global__ void recoverTheta(float *f, float *theta, float dT, float sigma, float a, int M)
 {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -111,28 +199,6 @@ __global__ void recoverTheta(float *f, float *theta, float dT, float sigma, floa
         float T = tid * dT;
         *(theta + tid) = dfdT + a * *(f + tid) + (sigma * sigma * (1.0f - expf(-2.0f * a * T))) / (2.0f * a);
     }
-}
-
-// B(t, T) = (1 - exp(-a * (T - t))) / a
-__device__ float bondB(float a, float t, float T)
-{
-    return (1.0f - expf(-a * (T - t))) / a;
-}
-
-// A(t, T) from the analytical Hull-White ZCB expression (subject eq. in Section 6.2)
-__device__ float bondA(float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
-{
-    float B = bondB(a, t, T);
-    float varTerm = (sigma * sigma * (1.0f - expf(-2.0f * a * T)) / (4.0f * a)) * B * B;
-    return (P0_T / P0_t) * expf(B * f0_t - varTerm);
-}
-
-// Analytical zero-coupon bond price P(t, T) = A(t, T) * exp(-B(t, T) * r(t))
-__device__ float analyticalZeroCouponBond(float r_t, float sigma, float a, float t, float T, float P0_t, float P0_T, float f0_t)
-{
-    float A = bondA(sigma, a, t, T, P0_t, P0_T, f0_t);
-    float B = bondB(a, t, T);
-    return A * expf(-B * r_t);
 }
 
 // Monte Carlo simulation on GPU for ZBC(S1, S2, K) = E[exp(-int_0^S1 r_s ds) * max(P(S1, S2) - K, 0)]
@@ -198,31 +264,6 @@ __global__ void zeroCouponBondCallPrice_k(curandState *devStates, float *sum_pay
         atomicAdd(sum_payoff, dev_payoff[0] / n);
         atomicAdd(sum2_payoff, dev2_payoff[0] / n);
     }
-}
-
-// Induction for d_sigma r(t) = M_{s,t} + (Sigma_{s,t} / sigma) * G
-__device__ float dShortRate_dsigma(float dr, float sigma, float a, float t, float s, float G)
-{
-    float dt = t - s;
-    float drift = dr * expf(-a * dt) +
-                  (2.0f * sigma * expf(-a * t) * (coshf(a * t) - coshf(a * s))) / (a * a);
-    float diff = sqrtf((1.0f - expf(-2.0f * a * dt)) / (2.0f * a));
-    return drift + diff * G;
-}
-
-// Derivative of P(t, T) = A(t, T) * exp(-B(t, T) * r(t)) w.r.t. sigma with fixed market data
-__device__ float dZeroCouponBond_dsigma(float P_t_T, float dr_t, float sigma, float a, float t, float T)
-{
-    float B = bondB(a, t, T);
-    float d_varTerm = (sigma * (1.0f - expf(-2.0f * a * T)) / (2.0f * a)) * B;
-    return -P_t_T * B * (dr_t + d_varTerm);
-}
-
-// Short-rate step keeping initial curve P(0, .) fixed at sigma0 when sigma is perturbed
-__device__ float shortRateFixedMarket(float r, float sigma, float sigma0, float a, float t, float s, float G)
-{
-    float extra_mean = ((sigma * sigma - sigma0 * sigma0) * expf(-a * t) * (coshf(a * t) - coshf(a * s))) / (a * a);
-    return average(r, a, t, s) + extra_mean + uncertainty(sigma, a, t, s) * G;
 }
 
 // Monte Carlo simulation of ZBC(S1, S2, K) with fixed market curve (for finite-difference comparison)
