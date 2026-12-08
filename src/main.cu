@@ -15,8 +15,7 @@ void testCUDA(cudaError_t error, const char *file, int line)
     }
 }
 
-// Has to be defined in the compilation in order to get the correct value of the
-// macros __FILE__ and __LINE__
+// Has to be defined in the compilation in order to get the correct value of the macros __FILE__ and __LINE__
 #define testCUDA(error) (testCUDA(error, __FILE__, __LINE__))
 
 // Helper on host to estimate P(0, T) using the Q1 kernel
@@ -34,38 +33,6 @@ static float estimateP0(curandState *devStates, float *dev_sum, unsigned long lo
     float sum = 0.0f;
     testCUDA(cudaMemcpy(&sum, dev_sum, sizeof(float), cudaMemcpyDeviceToHost));
     return sum / n;
-}
-
-double hostZeroCouponBondPrice(double sigma, double a, double T, int N)
-{
-    if (T <= 0.0 || N <= 0)
-        return 1.0;
-    double r = 0.012;
-    double dt = T / N;
-    double integral = 0.0;
-    for (int i = 0; i < N; i++)
-    {
-        double t = i * dt;
-        double k1 = (double)marketFitting((float)t) - a * r;
-        double k2 = (double)marketFitting((float)(t + 0.5 * dt)) - a * (r + 0.5 * dt * k1);
-        double k3 = (double)marketFitting((float)(t + 0.5 * dt)) - a * (r + 0.5 * dt * k2);
-        double k4 = (double)marketFitting((float)(t + dt)) - a * (r + dt * k3);
-        double next_r = r + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
-        integral += 0.5 * dt * (r + next_r);
-        r = next_r;
-    }
-    return exp(-integral + 0.5 * sigma * sigma * (1.0 / (a * a)) *
-                                (T - (2.0 / a) * (1.0 - exp(-a * T)) + (1.0 / (2.0 * a)) * (1.0 - exp(-2.0 * a * T))));
-}
-
-double hostForwardRate(double sigma, double a, double T, int N)
-{
-    const double eps = 1e-4;
-    double T0 = (T - eps < 0.0) ? 0.0 : T - eps;
-    double T1 = (T + eps > 10.0) ? 10.0 : T + eps;
-    double P1 = hostZeroCouponBondPrice(sigma, a, T1, N);
-    double P0 = hostZeroCouponBondPrice(sigma, a, T0, N);
-    return -(log(P1) - log(P0)) / (T1 - T0);
 }
 
 int main(void)
