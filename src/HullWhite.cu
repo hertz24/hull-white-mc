@@ -25,7 +25,7 @@ __device__ float average(float r, float a, float t, float s)
 
 __device__ float uncertainty(float sigma, float a, float t, float s)
 {
-    return sqrt(sigma * sigma * (1 - exp(-2 * a * (t - s))) / (2 * a));
+    return sqrtf(sigma * sigma * (1.0f - expf(-2.0f * a * (t - s))) / (2.0f * a));
 }
 
 __device__ float shortRate(float r, float sigma, float a, float t, float s, float G)
