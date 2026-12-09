@@ -1,6 +1,7 @@
-NVCC ?= nvcc
+NVCC := /usr/local/cuda-12.9/bin/nvcc
 
-CPPFLAGS ?= -O2 -Wno-deprecated-gpu-targets
+# temp
+CPPFLAGS := -ccbin $(CONDA_PREFIX)/bin/x86_64-conda-linux-gnu-g++ -Wno-deprecated-gpu-targets
 
 SRCDIR := src
 OBJDIR := obj
