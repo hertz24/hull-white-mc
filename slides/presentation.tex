@@ -58,16 +58,51 @@
 \end{frame}
 
 % ============================================================
-% SLIDE 2 : RESULTATS (1/5) — MODELE & COURBE DES TAUX
+% SLIDE 2 : CONTEXTE, MODELE & APPROCHE GPU
 % ============================================================
-\begin{frame}{Mod\`ele de Hull-White : courbe z\'ero-coupon $P(0, T)$ et taux forward $f(0, T)$}
+\begin{frame}{Contexte : mod\`ele de Hull-White et approche GPU}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{block}{Mod\`ele de taux court (1 facteur)}
+        \footnotesize
+        \centering $dr_t = (\theta(t) - a\,r_t)\,dt + \sigma\,dW_t$ \par
+        \raggedright\vspace{0.3em}
+        \begin{itemize}\setlength\itemsep{2pt}
+          \item Param\`etres : $r_0 = 0.012$, $a = 1$, $\sigma = 0.1$.
+          \item Drift $\theta(t)$ lin\'eaire par morceaux sur $[0, 10]$ (cassure en $T = 5$).
+          \item \textbf{Transition gaussienne exacte} : pas de biais d'Euler sur $r_t$.
+        \end{itemize}
+      \end{block}
+      \begin{block}{Pipeline de calcul}
+        \footnotesize
+        \begin{enumerate}\setlength\itemsep{2pt}
+          \item Courbe des taux : $P(0, T)$ et $f(0, T)$ sur $[0, 10]$.
+          \item Calibration inverse : retrouver $\theta(T)$ sur GPU.
+          \item Pricing d'un call sur z\'ero-coupon ($\mathrm{ZBC}$).
+          \item Sensibilit\'e \`a la volatilit\'e ($\partial_\sigma \mathrm{ZBC}$).
+        \end{enumerate}
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Parall\'elisation CUDA (RTX 3080)}
+        \small
+        \begin{itemize}\setlength\itemsep{4pt}
+          \item \textbf{1 thread = 1 trajectoire} : grille de $512 \times 512 = \mathbf{262\,144}$ trajectoires ($\Delta t = 0.01$).
+          \item \textbf{Registres \texttt{cuRAND}} : \'etat al\'eatoire copi\'e en local durant la boucle temporelle.
+          \item \textbf{R\'eduction en \texttt{\_\_shared\_\_}} : somme par bloc puis un seul \texttt{atomicAdd} global.
+          \item \textbf{Tirages communs} : m\^eme bruit gaussien pour stabiliser les d\'eriv\'ees num\'eriques.
+        \end{itemize}
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================
+% SLIDE 3 : RESULTATS (1/5) — COURBE DES TAUX
+% ============================================================
+\begin{frame}{Courbe z\'ero-coupon $P(0, T)$ et taux forward $f(0, T)$}
   \begin{center}
-    \footnotesize
-    \textbf{Dynamique} : $dr_t = (\theta(t) - a r_t)dt + \sigma dW_t$ ($r_0 = 0.012,\, a = 1,\, \sigma = 0.1$) \quad|\quad \textbf{GPU} : RTX 3080, $n = 2^{18} = 262\,144$ trajectoires, $\Delta t = 0.01$
-  \end{center}
-  \vspace{-0.2em}
-  \begin{center}
-    \includegraphics[height=0.47\textheight]{figures/fig_q1_curves.pdf}
+    \includegraphics[height=0.51\textheight]{figures/fig_q1_curves.pdf}
   \end{center}
   \vspace{-0.2em}
   \begin{columns}[T,onlytextwidth]
@@ -95,7 +130,7 @@
 \end{frame}
 
 % ============================================================
-% SLIDE 3 : RESULTATS (2/5) — CALIBRATION INVERSE DE THETA(T)
+% SLIDE 4 : RESULTATS (2/5) — CALIBRATION INVERSE DE THETA(T)
 % ============================================================
 \begin{frame}{Calibration inverse : reconstruction du drift $\theta(T)$ sur GPU}
   \begin{columns}[c,onlytextwidth]
@@ -128,7 +163,7 @@
 \end{frame}
 
 % ============================================================
-% SLIDE 4 : RESULTATS (3/5) — VALORISATION D'UN CALL ZBC
+% SLIDE 5 : RESULTATS (3/5) — VALORISATION D'UN CALL ZBC
 % ============================================================
 \begin{frame}{Valorisation d'une option call sur z\'ero-coupon : $\mathrm{ZBC}(5, 10, e^{-0.1})$}
   \begin{columns}[c,onlytextwidth]
@@ -161,7 +196,7 @@
 \end{frame}
 
 % ============================================================
-% SLIDE 5 : RESULTATS (4/5) — SENSIBILITE A LA VOLATILITE
+% SLIDE 6 : RESULTATS (4/5) — SENSIBILITE A LA VOLATILITE
 % ============================================================
 \begin{frame}{Sensibilit\'e \`a la volatilit\'e $\partial_\sigma \mathrm{ZBC}$ : trajectoriel vs diff\'erences finies}
   \begin{columns}[c,onlytextwidth]
@@ -195,7 +230,7 @@
 \end{frame}
 
 % ============================================================
-% SLIDE 6 : RESULTATS (5/5) — SYNTHESE ET PERFORMANCES GPU
+% SLIDE 7 : RESULTATS (5/5) — SYNTHESE ET PERFORMANCES GPU
 % ============================================================
 \begin{frame}{Synth\`ese des r\'esultats et performances GPU}
   \begin{table}
@@ -208,8 +243,8 @@
       \midrule
       \textbf{Courbe taux} & $P(0,T),\, f(0,T)$ & $P(0,5)=0.9474,\; f(0,5)=0.0126$ & Err. max $6.1\!\cdot\!10^{-4}$ / $1.6\!\cdot\!10^{-4}$ & $2.38\text{ ms}$ \\
       \textbf{Calibration} & Drift $\theta(T)$ & Pentes $0.00131$ / $0.00094$ & Test unit. $1.12 \times 10^{-5}$ & $0.015\text{ ms}$ \\
-      \textbf{Pricing} & $\mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.035551 \pm 0.000188$ & Convergence $O(n^{-1/2})$ & $1.19\text{ ms}$ \\
-      \textbf{Sensibilit\'e} & $\partial_\sigma \mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.229119 \pm 0.002008$ & DF centr\'ee ($10^{-3}$) : $0.229105$ & $2.08\text{ ms}$ \\
+      \textbf{Pricing} & $\mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.035551 \pm 0.000188$ & Analytique : $0.035711$ & $1.19\text{ ms}$ \\
+      \textbf{Sensibilit\'e} & $\partial_\sigma \mathrm{ZBC}(5, 10, e^{-0.1})$ & $0.229119 \pm 0.002008$ & DF ($10^{-3}$) : $0.229105$ & $2.08\text{ ms}$ \\
       \bottomrule
     \end{tabular}
   \end{table}
@@ -228,7 +263,7 @@
       \begin{block}{Efficacit\'e sur RTX 3080}
         \small
         \begin{itemize}\setlength\itemsep{3pt}
-          \item $262\,144$ trajectoires simul\'ees en $1\text{--}2\text{ ms}$ par noyau CUDA.
+          \item $262\,144$ trajectoires simul\'ees en $1\text{--}2.4\text{ ms}$ par noyau CUDA.
           \item Sensibilit\'e trajectorielle obtenue en un seul lancement de noyau.
         \end{itemize}
       \end{block}

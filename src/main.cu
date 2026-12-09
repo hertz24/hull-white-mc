@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
@@ -81,20 +83,6 @@ static double ci95(float sum, float sum2, int n)
     return 1.96 * std::sqrt(var / (n - 1));
 }
 
-static float estimateP0(curandState *devStates, float *dev_sum, float T, int N)
-{
-    using namespace parameters;
-    testCUDA(cudaMemset(dev_sum, 0, sizeof(float)));
-    init_curand_state<<<NB, NTPB>>>(seed, n, devStates);
-    testCUDA(cudaGetLastError());
-    zeroCouponBondPrice<<<NB, NTPB>>>(devStates, dev_sum, sigma, a, 0.0f, T, N, n);
-    testCUDA(cudaGetLastError());
-    testCUDA(cudaDeviceSynchronize());
-    float sum = 0.f;
-    testCUDA(cudaMemcpy(&sum, dev_sum, sizeof(float), cudaMemcpyDeviceToHost));
-    return sum / n;
-}
-
 struct MCResult
 {
     float mean = 0.f;
@@ -168,19 +156,29 @@ struct Q1Result
     float ms = 0.f;
 };
 
-static Q1Result runQ1(curandState *devStates, float *dev_sum)
+static Q1Result runQ1(curandState *devStates)
 {
     using namespace parameters;
     Q1Result r;
 
-    // P(0,T) Monte Carlo
-    GpuTimer timer;
-    for (int i = 0; i <= M; ++i)
+    // P(0,T) Monte Carlo en un seul lancement GPU
+    float *P_dev = nullptr;
+    testCUDA(cudaMalloc(&P_dev, (M + 1) * sizeof(float)));
+    testCUDA(cudaMemset(P_dev, 0, (M + 1) * sizeof(float)));
+
+    init_curand_state<<<NB, NTPB>>>(seed, n, devStates);
+    testCUDA(cudaGetLastError());
+
     {
-        float T = i * dT;
-        r.Pgrid[i] = estimateP0(devStates, dev_sum, T, (int)(T * N_per_unit));
+        GpuTimer timer;
+        zeroCouponBondCurve_k<<<NB, NTPB>>>(
+            devStates, P_dev, r0, sigma, a, dT, M, (int)(dT * N_per_unit), n);
+        testCUDA(cudaGetLastError());
+        r.ms = timer.stop();
     }
-    r.ms = timer.stop();
+
+    testCUDA(cudaMemcpy(r.Pgrid, P_dev, (M + 1) * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaFree(P_dev);
 
     // f(0,T) by finite differences on log P
     for (int i = 0; i <= M; ++i)
@@ -307,7 +305,7 @@ int main(void)
     // =======================================================================
     // Q1
     // =======================================================================
-    Q1Result q1 = runQ1(devStates, dev_sum);
+    Q1Result q1 = runQ1(devStates);
 
     printf("\n=== Tests Q1 ===\n");
     printf("Execution time Q1   = %f ms\n", q1.ms);
@@ -381,6 +379,7 @@ int main(void)
     printf("Estimated ZBC(%.1f, %.1f, exp(-0.1)=%f): %f\n",
            S1, S2, K, zbc.mean);
     printf("95%% CI error : %f\n", ci);
+    printf("Execution time (MC)     : %f ms\n", zbc.ms);
 
     // =======================================================================
     // Q3 : MC pathwise sensitivity ∂σ ZBC, compared to finite differences
@@ -402,6 +401,41 @@ int main(void)
     printf("Finite diff (eps=%.4f)  : %f\n", eps, sens_fd);
     printf("Abs diff |MC - FD|      : %f\n", fabsf(sens.mean - sens_fd));
     printf("Execution time (MC)     : %f ms\n", sens.ms);
+
+    // =======================================================================
+    // Bilan Q2.b & Q3 (validation analytique Brigo & Mercurio [3])
+    // =======================================================================
+    double B_S1_S2 = (1.0 - std::exp(-(double)a * (S2 - S1))) / (double)a;
+    double sigma_P = (double)sigma * B_S1_S2 * std::sqrt((1.0 - std::exp(-2.0 * (double)a * S1)) / (2.0 * (double)a));
+    double h_bm = std::log((double)P0_S2 / ((double)K * (double)P0_S1)) / sigma_P + 0.5 * sigma_P;
+    auto norm_cdf = [](double x) { return 0.5 * std::erfc(-x / std::sqrt(2.0)); };
+    auto norm_pdf = [](double x) { return std::exp(-0.5 * x * x) / std::sqrt(2.0 * M_PI); };
+    double zbc_exact = (double)P0_S2 * norm_cdf(h_bm) - (double)K * (double)P0_S1 * norm_cdf(h_bm - sigma_P);
+    double sens_exact = (double)P0_S2 * norm_pdf(h_bm) * (sigma_P / (double)sigma);
+    double zbc_lb = std::max((double)P0_S2 - (double)K * (double)P0_S1, 0.0);
+
+    printf("\n=== Bilan Q2.b & Q3 ===\n");
+    printf("ZBC analytique (Brigo-Mercurio) : %f (err = %e)\n", zbc_exact, std::fabs((double)zbc.mean - zbc_exact));
+    printf("d_sigma ZBC analytique          : %f (err = %e)\n", sens_exact, std::fabs((double)sens.mean - sens_exact));
+
+    int failed_q23 = 0;
+    auto check_q23 = [&](bool ok, const char *msg)
+    {
+        if (!ok)
+        {
+            printf("ECHEC %s\n", msg);
+            ++failed_q23;
+        }
+    };
+    check_q23((double)zbc.mean >= zbc_lb - 1e-4, "borne d'arbitrage ZBC");
+    check_q23(std::fabs((double)zbc.mean - zbc_exact) <= std::max(1e-3, 2.0 * ci), "Q2.b ZBC vs analytique");
+    check_q23(fabsf(sens.mean - sens_fd) < 1e-3f, "Q3 MC vs differences finies");
+    check_q23(std::fabs((double)sens.mean - sens_exact) <= std::max(5e-3, 2.0 * sens_ci), "Q3 d_sigma ZBC vs analytique");
+
+    if (failed_q23 == 0)
+        printf("Tous les tests Q2.b & Q3 passent.\n");
+    else
+        printf("%d test(s) Q2.b & Q3 en echec.\n", failed_q23);
 
     cudaFree(dev_sum);
     cudaFree(dev_sum2);
